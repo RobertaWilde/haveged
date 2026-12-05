@@ -49,6 +49,11 @@ struct pparams  {
    char           *watermark;       /* path to write_wakeup_threshold               */
    char           *command;         /* command which will be send/received          */
    H_UINT         time_interval;    /* Time interval in seconds to add entropy unconditionally */
+   H_UINT         pool_low;         /* low entropy pool watermark in words          */
+   H_UINT         pool_high;        /* high entropy pool watermark in words         */
+   H_UINT         pool_strength;    /* H_ENTROPY_STRENGTH used by the daemon        */
+   H_UINT         block_timeout;    /* max wait for high strength in milliseconds    */
+   pMsg           alert_out;        /* entropy pool alert callback                  */
   };
 /**
  * Buffer size used when not running as daemon

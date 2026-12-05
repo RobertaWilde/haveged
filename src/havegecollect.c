@@ -30,6 +30,11 @@
 #include "havegecollect.h"
 #include "havegetest.h"
 #include "havegetune.h"
+#if defined(__GNUC__)
+#define HP_ADD(p,v) __atomic_add_fetch((p), (v), __ATOMIC_RELAXED)
+#else
+#define HP_ADD(p,v) (*(p) += (v))
+#endif
 /**
  * Injection and capture diagnostics
  */
@@ -174,6 +179,19 @@ H_COLLECT *havege_ndcreate(/* RETURN: NULL on failure          */
       h_ctxt->havege_tests      = 0;
       h_ctxt->havege_extra      = 0;
       h_ctxt->havege_tics       = p+szBuffer;
+      h_ctxt->havege_lock       = malloc(sizeof(*h_ctxt->havege_lock));
+      if (NULL == h_ctxt->havege_lock) {
+         h_ptr->error = H_NOINIT;
+         havege_nddestroy(h_ctxt);
+         return NULL;
+         }
+      if (0 != pthread_mutex_init(h_ctxt->havege_lock, NULL)) {
+         free(h_ctxt->havege_lock);
+         h_ctxt->havege_lock = 0;
+         h_ptr->error = H_NOINIT;
+         havege_nddestroy(h_ctxt);
+         return NULL;
+         }
 
       /** An intermediate walk table twice the size of the L1 cache is allocated
        ** for use in permuting time stamp readings. The is meant to exercise
@@ -244,42 +262,110 @@ void havege_nddestroy(        /* RETURN: none           */
          free(h_ctxt->havege_tests);
          h_ctxt->havege_tests = 0;
          }
+      if (h_ctxt->havege_lock!=0) {
+         (void)pthread_mutex_destroy(h_ctxt->havege_lock);
+         free(h_ctxt->havege_lock);
+         h_ctxt->havege_lock = 0;
+         }
       free((void *)h_ctxt);
    }
 }
 /**
- * Read from the collector.
+ * Refill the collection buffer. The caller must hold havege_lock.
+ */
+static void havege_ndfill(     /* RETURN: none           */
+   H_COLLECT *h_ctxt)         /* IN: collector context  */
+{
+   H_PTR h_ptr = (H_PTR)(h_ctxt->havege_app);
+   pMeter pm;
+
+   if (0 != (pm = h_ptr->metering))
+      (*pm)(h_ctxt->havege_idx, 0);
+#ifdef ONLINE_TESTS_ENABLE
+   {
+      procShared *ps = (procShared *)(h_ptr->testData);
+      do {
+         (void) havege_gather(h_ctxt);
+         (void) ps->run(h_ctxt, 1);
+         } while(ps->discard(h_ctxt)>0);
+   }
+#else
+   (void) havege_gather(h_ctxt);
+#endif
+   h_ptr->n_fills += 1;
+   HP_ADD(&h_ptr->pool_refills, 1);
+   if (0 != pm)
+      (*pm)(h_ctxt->havege_idx, 1);
+   h_ctxt->havege_nptr = 0;
+}
+/**
+ * Serialize buffer access. The lock is intentionally only taken at the take
+ * boundary, never inside the per-word water level check.
+ */
+void havege_ndlock(
+   H_COLLECT *h_ctxt)
+{
+   if (NULL != h_ctxt && NULL != h_ctxt->havege_lock)
+      (void)pthread_mutex_lock(h_ctxt->havege_lock);
+}
+
+void havege_ndunlock(
+   H_COLLECT *h_ctxt)
+{
+   if (NULL != h_ctxt && NULL != h_ctxt->havege_lock)
+      (void)pthread_mutex_unlock(h_ctxt->havege_lock);
+}
+/**
+ * Read from an already locked collector.
+ */
+H_UINT havege_ndread_locked(  /* RETURN: data value     */
+   H_COLLECT *h_ctxt)         /* IN: collector context  */
+{
+   H_PTR h_ptr = (H_PTR)(h_ctxt->havege_app);
+   H_UINT level;
+
+   if (h_ctxt->havege_nptr >= h_ctxt->havege_szFill)
+      havege_ndfill(h_ctxt);
+   level = h_ctxt->havege_szFill - h_ctxt->havege_nptr - 1;
+#ifdef   RAW_OUT_ENABLE
+   if (0!=(h_ctxt->havege_raw & H_DEBUG_RAW_OUT)) {
+      havege_pool_note_take(h_ptr, level,
+         (H_ENTROPY_STRENGTH)h_ptr->pool_strength);
+      return h_ctxt->havege_tics[h_ctxt->havege_nptr++];
+      }
+#endif
+   havege_pool_note_take(h_ptr, level,
+      (H_ENTROPY_STRENGTH)h_ptr->pool_strength);
+   return RESULT[h_ctxt->havege_nptr++];
+}
+/**
+ * Read from the collector. This is safe for concurrent callers and performs
+ * the water level check on the take path.
  */
 H_UINT havege_ndread(         /* RETURN: data value     */
    H_COLLECT *h_ctxt)         /* IN: collector context  */
 {
-   if (h_ctxt->havege_nptr >= h_ctxt->havege_szFill) {
-      H_PTR h_ptr = (H_PTR)(h_ctxt->havege_app);
-      pMeter pm;
+   H_UINT value;
 
-      if (0 != (pm = h_ptr->metering))
-         (*pm)(h_ctxt->havege_idx, 0);
-#ifdef ONLINE_TESTS_ENABLE
-      {
-         procShared *ps = (procShared *)(h_ptr->testData);
-         do {
-            (void) havege_gather(h_ctxt);
-            (void) ps->run(h_ctxt, 1);
-            } while(ps->discard(h_ctxt)>0);
-      }
-#else
-      (void) havege_gather(h_ctxt);
-#endif
-      h_ptr->n_fills += 1;
-      if (0 != pm)
-         (*pm)(h_ctxt->havege_idx, 1);
-      h_ctxt->havege_nptr = 0;
-      }
-#ifdef   RAW_OUT_ENABLE
-   if (0!=(h_ctxt->havege_raw & H_DEBUG_RAW_OUT))
-      return h_ctxt->havege_tics[h_ctxt->havege_nptr++];
-#endif
-   return RESULT[h_ctxt->havege_nptr++];
+   havege_ndlock(h_ctxt);
+   value = havege_ndread_locked(h_ctxt);
+   havege_ndunlock(h_ctxt);
+   return value;
+}
+/**
+ * Force a refill so a HIGH strength request can be met. The caller must hold
+ * havege_lock.
+ */
+int havege_ndrefresh(         /* RETURN: non-zero on failure */
+   H_COLLECT *h_ctxt)         /* IN: collector context       */
+{
+   havege_ndfill(h_ctxt);
+   if (H_NOERR != (H_UINT)h_ctxt->havege_err)
+      return 1;
+   havege_pool_note_take((H_PTR)h_ctxt->havege_app,
+      h_ctxt->havege_szFill, (H_ENTROPY_STRENGTH)
+      ((H_PTR)h_ctxt->havege_app)->pool_strength);
+   return 0;
 }
 /**
  * Setup haveged

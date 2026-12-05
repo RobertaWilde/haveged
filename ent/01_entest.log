@@ -1,0 +1,9 @@
+
+Test Results
+Sample:      16777216 bytes
+Entropy:     7.999988 bits
+Chi-Square:  272.294037(21.813780%)
+Mean:        127.539756
+PI:          3.140883(-0.022581%)
+Correlation: -0.000161
+Sample looks good!

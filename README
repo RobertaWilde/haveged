@@ -281,6 +281,15 @@ If daemon interface is enabled, the following options are available:
    --pid        , -p [] The location of the daemon pid file, default: /var/run/haveged.pid
    --run        , -r [] 0=daemon,1=config info,>1=Write <r>KB sample file
    --write      , -w [] Set write_wakeup_threshold [bits]
+   --pool-low   , -L [] Low entropy pool watermark [words]
+   --pool-high  , -H [] High entropy pool watermark [words]
+   --strength   , -S [] Entropy strength: 1=best-effort, 2=normal, 3=high, 4=strict
+   --block-timeout, -B [] Maximum wait for high strength [ms]
+
+The entropy pool is tracked by a water-level/threshold/state machine. A level
+exactly equal to a watermark is treated as sufficient. Best-effort and normal
+takes degrade with a warning below their required watermark; high strength
+refills before returning and strict strength fails with H_EBLOCKED.
 
 If haveged is running detached, diagnostic output is written to syslog, otherwise
 output is written to stderr.
@@ -299,7 +308,9 @@ is displayed and haveged exits without generating data:
 <prog>: ver: <ver>; arch: <arch>; vend: <vend>, build: (<opts>); collect: <collect>
 <prog>: cpu: <cpu> (<tune>);data: <data> (<tune>); inst: <inst> (<tune>); idx: <idx>; sz: <sz>
 <prog>: tot tests(<spec>): <score>; continuous tests(<spec>):<score> last entropy estimate <ent>
-<prog>: fills: <fills>, generated: <total>
+<prog>: fills: <fills>, generated: <total>, pool: <level>/<capacity> words
+(low <low> high <high>) state <state> degraded <degraded> blocked <blocked>
+alerts <alerts>
 
 where
     <prog>     build:  program name - normally haveged

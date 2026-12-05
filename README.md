@@ -298,6 +298,19 @@ If daemon interface is enabled, the following options are available:
    --pid        , -p [] The location of the daemon pid file, default: /var/run/haveged.pid
    --run        , -r [] 0=daemon,1=config info,>1=Write <r>KB sample file
    --write      , -w [] Set write_wakeup_threshold [bits]
+   --pool-low   , -L [] Low entropy pool watermark [words]
+   --pool-high  , -H [] High entropy pool watermark [words]
+   --strength   , -S [] Entropy strength: 1=best-effort, 2=normal, 3=high, 4=strict
+   --block-timeout, -B [] Maximum wait for high strength [ms]
+
+The entropy pool is tracked by a water-level/threshold/state machine. The low
+watermark is the minimum level for H_STRENGTH_NORMAL, and the high watermark is
+the minimum level for H_STRENGTH_HIGH and H_STRENGTH_STRICT. A level exactly
+equal to a watermark counts as sufficient. When a take starts below the
+requested watermark, best-effort and normal callers receive data flagged as
+degraded and a rate-limited warning is emitted on downward state transitions. High
+strength refills the pool before returning; strict strength fails immediately
+with H_EBLOCKED instead of returning weak data.
 
 If haveged is running detached, diagnostic output is written to syslog, otherwise
 output is written to stderr.
@@ -316,7 +329,9 @@ is displayed and haveged exits without generating data:
 <prog>: ver: <ver>; arch: <arch>; vend: <vend>, build: (<opts>); collect: <collect>
 <prog>: cpu: <cpu> (<tune>);data: <data> (<tune>); inst: <inst> (<tune>); idx: <idx>; sz: <sz>
 <prog>: tot tests(<spec>): <score>; continuous tests(<spec>):<score> last entropy estimate <ent>
-<prog>: fills: <fills>, generated: <total>
+<prog>: fills: <fills>, generated: <total>, pool: <level>/<capacity> words
+(low <low> high <high>) state <state> degraded <degraded> blocked <blocked>
+alerts <alerts>
 
 where
     <prog>     build:  program name - normally haveged
@@ -336,6 +351,8 @@ where
     <score>    exec:   pass/fail counts for AIS test procedures
     <fills>    exec:   number of times buffer was filled
     <total>    exec:   number of bytes output
+    <level>    exec:   current entropy pool water level in words
+    <state>    exec:   empty, critical, low, ready, or blocked
 
 build option flags represent the ./configure options as:
     C=clock_gettime, D=diagnostic I=tune with cpuid, M=multi-core, T=online tests, V=tune with vfs
@@ -444,3 +461,19 @@ sub package has been built.
 
 Several sample package spec files are provided as contrib/build/*.spec. The
 havege_sample.c source demonstrates usage of the havege.h API.
+
+ENTROPY POOL MONITORING
+
+The library exposes the same water-level machine used by the daemon. The
+following calls are O(1) and safe to use from monitoring threads:
+
+   H_UINT       havege_pool_level(H_PTR h);
+   H_POOL_STATE havege_pool_state(H_PTR h);
+   int          havege_pool_status(H_PTR h, H_POOL_STATUS *status);
+   int          havege_pool_would_block(H_PTR h, H_UINT need,
+                                        H_ENTROPY_STRENGTH strength);
+
+Callers that must declare a strength use havege_rng_ex() (or the
+havege_rng_strength() alias). The historic havege_rng() interface is unchanged:
+it keeps using the handle's configured strength (normal by default) and only
+flags degraded output through the pool status instead of failing the call.

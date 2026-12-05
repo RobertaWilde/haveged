@@ -156,6 +156,31 @@ Default is 0. Use -1 for all diagnostics.
 -w nnn, --write=nnn
 Set write_wakeup_threshold of daemon interface to nnn bits. Applies only to run level 0.
 .TP
+-L nnn, --pool-low=nnn
+Set the low entropy pool watermark to nnn words. A water level exactly equal
+to this value is sufficient for normal strength takes. Default is one eighth
+of the collection buffer.
+.TP
+-H nnn, --pool-high=nnn
+Set the high entropy pool watermark to nnn words. A water level exactly equal
+to this value is sufficient for high and strict strength takes. Default is one
+half of the collection buffer.
+.TP
+-S n, --strength=n
+Declare the entropy strength used when taking data from the pool:
+
+1 = best-effort, serve whatever is available and flag degraded output.
+
+2 = normal (default), require the low watermark; degrade with a warning below it.
+
+3 = high, require the high watermark and refill before returning.
+
+4 = strict, require the high watermark and fail with H_EBLOCKED instead of
+degrading or refilling.
+.TP
+-B n, --block-timeout=n
+Upper bound in milliseconds for a high strength take to wait for a refill.
+.TP
 -V, --version
 Print version information and exit
 .TP

@@ -55,6 +55,64 @@ typedef void (*pMsg)(const char *format, ...);
  */
 typedef int (*pRawIn)(volatile H_UINT *pData, H_UINT szData);
 /**
+ * Strength requested by a caller taking entropy. The strength selects the
+ * minimum water level that must be available before the request is served
+ * without degradation, and what happens when that level is not available.
+ *
+ * H_STRENGTH_DEFAULT is zero and selects the handle default (normal unless
+ * configured otherwise) so zero initialized H_PARAMS keeps the historic
+ * havege_rng() behaviour. Explicit strengths are non-zero.
+ */
+typedef enum {
+   H_STRENGTH_DEFAULT = 0,       /* use handle/parameter default          */
+   H_STRENGTH_BEST_EFFORT,       /* serve whatever is available           */
+   H_STRENGTH_NORMAL,            /* require low watermark, degrade after  */
+   H_STRENGTH_HIGH,               /* require high watermark, refill/wait   */
+   H_STRENGTH_STRICT              /* require high watermark, never degrade */
+} H_ENTROPY_STRENGTH;
+/**
+ * Entropy pool state. The state is derived from the current water level and
+ * the configured low/high watermarks. The thresholds are inclusive: a pool
+ * whose level equals the high watermark is READY, and a pool whose level
+ * equals the low watermark is LOW (and therefore sufficient for NORMAL).
+ */
+typedef enum {
+   H_POOL_UNDEFINED = 0,
+   H_POOL_STATE_EMPTY,           /* no words available                    */
+   H_POOL_STATE_CRITICAL,        /* below low watermark                   */
+   H_POOL_STATE_LOW,             /* low watermark .. high watermark       */
+   H_POOL_STATE_READY,           /* high watermark or above               */
+   H_POOL_STATE_BLOCKED          /* last take could not meet strength     */
+} H_POOL_STATE;
+/**
+ * Snapshot of the entropy pool water level machine.
+ */
+typedef struct {
+   H_UINT         level;         /* words currently available             */
+   H_UINT         capacity;      /* words in a full collection buffer     */
+   H_UINT         low_water;     /* low watermark in words                */
+   H_UINT         high_water;    /* high watermark in words               */
+   H_UINT         state;         /* H_POOL_STATE                          */
+   H_UINT         strength;      /* configured default strength           */
+   H_UINT         degraded;      /* last take was degraded                */
+   H_UINT         blocked;       /* last take was blocked by water level  */
+   H_UINT         alerts;        /* low/empty pool transitions reported   */
+   H_UINT         refills;       /* collector refills since creation      */
+} H_POOL_STATUS;
+/**
+ * Result details for a strength aware entropy take.
+ */
+typedef struct {
+   H_UINT         requested;     /* words requested                       */
+   H_UINT         delivered;     /* words actually returned               */
+   H_UINT         strength;      /* H_ENTROPY_STRENGTH used               */
+   H_UINT         state;         /* pool state when the take was checked  */
+   H_UINT         level;         /* water level when the take was checked */
+   H_UINT         threshold;     /* minimum level for the requested strength */
+   H_UINT         degraded;      /* non-zero if best effort data was used */
+   H_UINT         blocked;       /* non-zero if strength could not be met */
+} H_RNG_STATUS;
+/**
  * options for H_PARAMS below. Lower byte transferred from verbose settings
  * upper byte set by diagnositic run options
  */
@@ -70,6 +128,15 @@ typedef int (*pRawIn)(volatile H_UINT *pData, H_UINT szData);
 #define H_DEBUG_RAW_OUT   0x100           /* diagnostic output             */
 #define H_DEBUG_RAW_IN    0x200           /* diagnostic input              */
 #define H_DEBUG_TEST_IN   0x400           /* input test data               */
+
+/**
+ * Strength may also be declared through the existing H_PARAMS::options field.
+ * The bits are above the diagnostic flags so existing options keep their
+ * meaning.
+ */
+#define H_POOL_STRENGTH_SHIFT   16
+#define H_POOL_STRENGTH_MASK    0x00070000
+#define H_POOL_STRENGTH(s)      ((H_UINT)(s) << H_POOL_STRENGTH_SHIFT)
 
 /**
  * Initialization parameters. Use non-zero values to override default values.
@@ -104,6 +171,11 @@ typedef struct {
    char        *procFs;                   /* proc mount point override     */
    char        *sysFs;                    /* sys mount point override      */
    char        *testSpec;                 /* test specification            */
+   H_UINT      poolLowWater;              /* low watermark in words, 0=auto */
+   H_UINT      poolHighWater;             /* high watermark in words, 0=auto*/
+   H_UINT      strength;                  /* H_ENTROPY_STRENGTH            */
+   H_UINT      blockTimeout;              /* max wait for HIGH in ms       */
+   pMsg        alert_out;                 /* pool alert display method     */
 } H_PARAMS;
 /**
  * Status codes used in the error member of h_anchor
@@ -128,7 +200,9 @@ typedef enum {
    H_NORQST,                              /* 16 sem_post request failed          */
    H_NOCOMP,                              /* 17 wait for completion failed       */
    H_EXIT,                                /* 18 Exit signal                      */
-   H_NOTIMER                              /* 19 timer failed                     */
+   H_NOTIMER,                             /* 19 timer failed                     */
+   H_ELOWENTROPY,                         /* 20 pool below requested strength   */
+   H_EBLOCKED                             /* 21 high strength take was blocked  */
 } H_ERR;
 /**
  * Keep compiler honest
@@ -162,6 +236,18 @@ typedef struct h_anchor {
    H_UINT      n_cores;                   /* number of cores                  */
    H_UINT      n_fills;                   /* number of buffer fills           */
    size_t      n_entropy_bytes;           /* total amount of entropy (byte)   */
+   volatile H_UINT pool_level;            /* words currently available        */
+   volatile H_UINT pool_capacity;         /* words in a full buffer           */
+   volatile H_UINT pool_low;              /* low watermark in words           */
+   volatile H_UINT pool_high;             /* high watermark in words          */
+   volatile H_UINT pool_state;            /* H_POOL_STATE                     */
+   volatile H_UINT pool_strength;         /* configured default strength      */
+   volatile H_UINT pool_degraded;         /* last take used degraded data     */
+   volatile H_UINT pool_blocked;          /* last take could not meet strength*/
+   volatile H_UINT pool_alerts;           /* low/empty transitions reported   */
+   volatile H_UINT pool_refills;          /* buffer refills since creation    */
+   volatile H_UINT pool_block_timeout;    /* max wait for HIGH in ms          */
+   pMsg        alert_msg;                 /* pool alert output method         */
 } *H_PTR;
 /**
  * Fail/Success counters for tot and production tests.
@@ -214,6 +300,14 @@ typedef struct h_status {
    H_UINT        d_cache;                    /* size of L1 data cache KB        */
    H_UINT        n_tests[H_OLT_PROD_B_P+1];  /* test statistics [5]             */
    double        last_test8;                 /* last test8 result [6]           */
+   H_UINT        pool_level;                 /* current water level in words    */
+   H_UINT        pool_capacity;              /* full buffer capacity in words   */
+   H_UINT        pool_low;                   /* low watermark in words          */
+   H_UINT        pool_high;                  /* high watermark in words         */
+   H_UINT        pool_state;                 /* H_POOL_STATE                    */
+   H_UINT        pool_degraded;              /* last take degraded              */
+   H_UINT        pool_blocked;               /* last take blocked               */
+   H_UINT        pool_alerts;                /* pool transitions reported       */
 } *H_STATUS;
 /**
  * Standard presentation formats for havege_status_dump.
@@ -227,6 +321,8 @@ typedef enum {
 /* [tot tests (%s): A:%d/%d B: %d/%d;][continuous tests (%s): A:%d/%d B: %d/%d;][last entropy estimate %g] */
    H_SD_TOPIC_SUM,
 /* fills: %d, generated: %.4g %c bytes */
+   H_SD_TOPIC_POOL
+/* pool: %d/%d words (low %d high %d) state %s degraded %d blocked %d alerts %d */
 } H_SD_TOPIC;
 /**
  * Public prototypes. Library users note that "havege_*" is reserved for library
@@ -271,6 +367,60 @@ void        havege_destroy(H_PTR hptr);
  *                        H_NORQST, H_NOCOMP, H_EXIT
  */
 int         havege_rng(H_PTR hptr, H_UINT *buf, H_UINT sz);
+/**
+ * Strength aware variant of havege_rng(). The caller declares how much entropy
+ * strength the result must have. If status is non-null it receives the water
+ * level, threshold and degradation decision made on the take path.
+ *
+ * H_STRENGTH_BEST_EFFORT and H_STRENGTH_NORMAL return data even when the pool
+ * is below the requested watermark; such results are flagged as degraded.
+ * H_STRENGTH_HIGH refills the pool before returning, and fails with
+ * H_ELOWENTROPY if the strength cannot be met.
+ * H_STRENGTH_STRICT never waits; it fails immediately with H_EBLOCKED when
+ * the high watermark is not available.
+ *
+ * Returns the number of H_UINT read, or -1 on failure.
+ */
+int         havege_rng_ex(H_PTR hptr, H_UINT *buf, H_UINT sz,
+                          H_ENTROPY_STRENGTH strength, H_RNG_STATUS *status);
+/**
+ * Alias retained for callers that prefer the strength in the function name.
+ */
+int         havege_rng_strength(H_PTR hptr, H_UINT *buf, H_UINT sz,
+                                H_ENTROPY_STRENGTH strength,
+                                H_RNG_STATUS *status);
+/**
+ * Pure level/threshold/state classifier. Thresholds are inclusive: level==high
+ * is READY and level==low is LOW.
+ */
+H_POOL_STATE havege_pool_classify(H_UINT level, H_UINT low_water, H_UINT high_water);
+/**
+ * Cheap, lock free water level queries intended for monitoring and for the
+ * entropy take path. They are O(1) and do not call the collector.
+ */
+H_UINT      havege_pool_level(H_PTR hptr);
+H_UINT      havege_pool_capacity(H_PTR hptr);
+H_POOL_STATE havege_pool_state(H_PTR hptr);
+/**
+ * Fill a pool status snapshot. Returns non-zero on success.
+ */
+int         havege_pool_status(H_PTR hptr, H_POOL_STATUS *status);
+/**
+ * Change the low/high watermarks. A zero value selects the default derived
+ * from the collection buffer size. Values are clamped to the buffer capacity.
+ */
+int         havege_pool_configure(H_PTR hptr, H_UINT low_water, H_UINT high_water);
+/**
+ * Change the default strength used by havege_rng().
+ */
+int         havege_pool_set_strength(H_PTR hptr, H_ENTROPY_STRENGTH strength);
+/**
+ * Non-blocking blocking determination: returns non-zero when a take of need
+ * words at the declared strength cannot be served from the current water
+ * level without refilling/degrading.
+ */
+int         havege_pool_would_block(H_PTR hptr, H_UINT need,
+                                    H_ENTROPY_STRENGTH strength);
 /**
  * Warm up the RNG and run the start-up tests. The operation suceeded if the
  * error member of the handle is H_NOERR. A failed handle should be disposed

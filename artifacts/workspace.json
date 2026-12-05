@@ -1,0 +1,17 @@
+{
+  "root": "/home/dev/feedback/uid68151",
+  "B": "/home/dev/feedback/uid68151",
+  "sha": "42fa985111cacfa3b94adb8eb60da24f456a2bb3",
+  "wslDistro": "Ubuntu-26.04",
+  "source": {
+    "owner": "jirka-h",
+    "repo": "haveged",
+    "sha": "42fa985111cacfa3b94adb8eb60da24f456a2bb3"
+  },
+  "fork": {
+    "owner": "RobertaWilde",
+    "repo": "haveged",
+    "cloneUrl": "https://github.com/RobertaWilde/haveged.git"
+  },
+  "at": "2026-12-05T01:25:55.636Z"
+}

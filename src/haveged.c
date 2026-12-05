@@ -95,7 +95,12 @@ static struct pparams defaults = {
   .verbose        = 0,
   .watermark      = "/proc/sys/kernel/random/write_wakeup_threshold",
   .command        = 0,
-  .time_interval  = TIME_INTERVAL
+  .time_interval  = TIME_INTERVAL,
+  .pool_low       = 0,
+  .pool_high      = 0,
+  .pool_strength  = H_STRENGTH_NORMAL,
+  .block_timeout  = 0,
+  .alert_out      = 0
   };
 struct pparams *params = &defaults;
 
@@ -169,6 +174,10 @@ int main(int argc, char **argv)
       "T", "time_interval", "1", "Time interval in seconds to add entropy unconditionally. Max rate/timestep is " TOSTRING(PSELECT_TIMEOUT) " seconds. Default: " TOSTRING(TIME_INTERVAL) " seconds.",
       "v", "verbose",     "1", "Verbose mask 0=none,1=summary,2=retries,4=timing,8=loop,16=code,32=test,64=RNDADDENTROPY",
       "w", "write",       "1", "Set write_wakeup_threshold [bits]",
+      "L", "pool-low",    "1", "Low entropy pool watermark [words]",
+      "H", "pool-high",   "1", "High entropy pool watermark [words]",
+      "S", "strength",    "1", "Entropy strength: 1=best-effort, 2=normal, 3=high, 4=strict",
+      "B", "block-timeout", "1", "Maximum wait for high strength [ms]",
       "V", "version",     "0", "Print version information and exit",
       "h", "help",        "0", "This help"
       };
@@ -359,6 +368,20 @@ int main(int argc, char **argv)
             params->setup |= SET_LWM;
             params->low_water = ATOU(optarg);
             break;
+         case 'L':
+            params->pool_low = ATOU(optarg);
+            break;
+         case 'H':
+            params->pool_high = ATOU(optarg);
+            break;
+         case 'S':
+            params->pool_strength = ATOU(optarg);
+            if (params->pool_strength > H_STRENGTH_STRICT)
+               error_exit("invalid entropy strength: %s", optarg);
+            break;
+         case 'B':
+            params->block_timeout = ATOU(optarg);
+            break;
          case '?':
          case 'h':
             usage(0, nopts, long_options, cmds);
@@ -526,6 +549,8 @@ int main(int argc, char **argv)
 #endif
    if (params->tests_config == 0)
      params->tests_config = (0 != (params->setup & RUN_AS_APP))? TESTS_DEFAULT_APP : TESTS_DEFAULT_RUN;
+   if (params->alert_out == 0)
+      params->alert_out = print_msg;
    memset(&cmd, 0, sizeof(H_PARAMS));
    cmd.collectSize = params->buffersz;
    cmd.icacheSize  = params->i_cache;
@@ -533,6 +558,11 @@ int main(int argc, char **argv)
    cmd.options     = params->verbose & 0xff;
    cmd.nCores      = params->ncores;
    cmd.testSpec    = params->tests_config;
+   cmd.poolLowWater  = params->pool_low;
+   cmd.poolHighWater = params->pool_high;
+   cmd.strength      = params->pool_strength;
+   cmd.blockTimeout  = params->block_timeout;
+   cmd.alert_out     = params->alert_out;
    cmd.msg_out     = print_msg;
    if (0 != (params->setup & RUN_AS_APP)) {
       cmd.ioSz = APP_BUFF_SIZE * sizeof(H_UINT);
@@ -670,6 +700,7 @@ static void run_daemon(    /* RETURN: nothing   */
    struct rand_pool_info   *output;
    struct stat stat_buf;
    time_t t[2];
+   static H_POOL_STATE kernel_pool_state = H_POOL_UNDEFINED;
 
    if (0 != params->run_level) {
       anchor_info(h);
@@ -707,7 +738,8 @@ static void run_daemon(    /* RETURN: nothing   */
    for(;;) {
       int current,nbytes,r,max=0;
       H_UINT fills;
-      char buf[120];
+      char buf[256];
+      H_RNG_STATUS rstat;
       fd_set write_fd;
 #ifndef NO_COMMAND_MODE
       fd_set read_fd;
@@ -722,8 +754,11 @@ static void run_daemon(    /* RETURN: nothing   */
         nbytes = poolSize;
         r = (nbytes+sizeof(H_UINT)-1)/sizeof(H_UINT);
         fills = h->n_fills;
-        if (havege_rng(h, (H_UINT *)output->buf, r)<1)
+        if (havege_rng_ex(h, (H_UINT *)output->buf, r,
+                          (H_ENTROPY_STRENGTH)params->pool_strength, &rstat)<1)
           error_exit("RNG failed! %d", h->error);
+        if (rstat.degraded)
+          print_msg("entropy pool below requested strength, using degraded output\n");
         output->buf_size = nbytes;
         /* entropy is 8 bits per byte */
         output->entropy_count = nbytes * 8;
@@ -813,14 +848,32 @@ static void run_daemon(    /* RETURN: nothing   */
 
       if (ioctl(random_fd, RNDGETENTCNT, &current) == -1)
          error_exit("Couldn't query entropy-level from kernel");
+      {
+         H_UINT low  = poolSize < 8 ? 1 : (H_UINT)poolSize / 8;
+         H_UINT high = poolSize < 2 ? (H_UINT)poolSize : (H_UINT)poolSize / 2;
+         H_POOL_STATE state = havege_pool_classify((H_UINT)current, low, high);
+
+         if (kernel_pool_state != H_POOL_UNDEFINED &&
+             (H_UINT)state < (H_UINT)kernel_pool_state &&
+             (H_UINT)state != H_POOL_STATE_BLOCKED)
+            print_msg("kernel entropy pool %s: water level %d/%d bits "
+                      "(low %u, high %u)\n",
+                      state == H_POOL_STATE_EMPTY ? "empty" :
+                      state == H_POOL_STATE_CRITICAL ? "critical" : "low",
+                      current, poolSize, low, high);
+         kernel_pool_state = state;
+      }
       /* get number of bytes needed to fill pool */
       nbytes = (poolSize - current + 7)/8;
       if(nbytes<1)   continue;
       /* get that many random bytes */
       r = (nbytes+sizeof(H_UINT)-1)/sizeof(H_UINT);
       fills = h->n_fills;
-      if (havege_rng(h, (H_UINT *)output->buf, r)<1)
+      if (havege_rng_ex(h, (H_UINT *)output->buf, r,
+                        (H_ENTROPY_STRENGTH)params->pool_strength, &rstat)<1)
          error_exit("RNG failed! %d", h->error);
+      if (rstat.degraded)
+        print_msg("entropy pool below requested strength, using degraded output\n");
       output->buf_size = nbytes;
       /* entropy is 8 bits per byte */
       output->entropy_count = nbytes * 8;
@@ -860,7 +913,7 @@ static void set_watermark( /* RETURN: nothing   */
  */
 static void anchor_info(H_PTR h)
 {
-   char       buf[120];
+   char       buf[256];
    H_SD_TOPIC topics[4] = {H_SD_TOPIC_BUILD, H_SD_TOPIC_TUNE, H_SD_TOPIC_TEST, H_SD_TOPIC_SUM};
    int        i;
 

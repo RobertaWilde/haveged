@@ -23,6 +23,7 @@
 /**
  ** Definitions needed to build haveged
  */
+#include <pthread.h>
 #include "havege.h"
 /**
  * The collection context
@@ -48,6 +49,7 @@ typedef struct h_collect {
    H_UINT   havege_err;                   /* H_ERR enum for status         */
    void    *havege_tests;                 /* opague test context           */
    void    *havege_extra;                 /* other allocations             */
+   pthread_mutex_t *havege_lock;          /* refill / concurrent take lock */
    H_UINT   havege_bigarray[1];           /* collection buffer             */
 } volatile H_COLLECT;
 /**
@@ -210,6 +212,18 @@ typedef struct h_collect {
 H_COLLECT   *havege_ndcreate(H_PTR hptr, H_UINT nCollector);
 void        havege_nddestroy(H_COLLECT *rdr);
 H_UINT      havege_ndread(H_COLLECT *rdr);
+/**
+ * Internal helpers used by the strength aware take path in havege.c.
+ */
+void        havege_ndlock(H_COLLECT *rdr);
+void        havege_ndunlock(H_COLLECT *rdr);
+H_UINT      havege_ndread_locked(H_COLLECT *rdr);
+int         havege_ndrefresh(H_COLLECT *rdr);
 void        havege_ndsetup(H_PTR hptr);
+/**
+ * Update the public water level fields after a collection change.
+ */
+void        havege_pool_note_take(H_PTR hptr, H_UINT level,
+                                  H_ENTROPY_STRENGTH strength);
 
 #endif

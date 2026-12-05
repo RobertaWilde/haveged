@@ -33,6 +33,21 @@
 #include "havegetest.h"
 #include "havegetune.h"
 /**
+ * Atomic access to the hot water-level fields. A relaxed load is enough for
+ * the fast path: the state is advisory and the authoritative takes are serialized
+ * at the collector boundary.
+ */
+#if defined(__GNUC__)
+#define HP_LOAD(p)      __atomic_load_n((p), __ATOMIC_RELAXED)
+#define HP_STORE(p,v)   __atomic_store_n((p), (v), __ATOMIC_RELAXED)
+#define HP_ADD(p,v)     __atomic_add_fetch((p), (v), __ATOMIC_RELAXED)
+#else
+#define HP_LOAD(p)      (*(p))
+#define HP_STORE(p,v)   (*(p) = (v))
+#define HP_ADD(p,v)     (*(p) += (v))
+#endif
+#define H_POOL_ALERT_INTERVAL 1024
+/**
  * The library version interface results in a pair of version definitions
  * which must agree yet must also be string literals. No foolproof build
  * mechanism could be devised to ensure this, so a run-time check was added
@@ -54,6 +69,7 @@ typedef struct {
    H_UINT   exit_ct;    /* shutdown counter        */
    H_UINT   count;      /* associated count        */
    H_UINT   last;       /* last output             */
+   H_UINT   mode;       /* request mode            */
    H_UINT   *out;       /* buffer pointer          */
    H_UINT   fatal;      /* fatal error in last     */
    sem_t    flags[1];   /* thread signals          */
@@ -94,6 +110,8 @@ typedef struct {
  * Local prototypes
  */
 static void havege_mute(const char *format, ...);
+static H_ENTROPY_STRENGTH havege_pool_resolve_strength(
+   H_ENTROPY_STRENGTH strength, H_UINT fallback);
 /**
  * Initialize the environment based upon the tuning survey. This includes,
  * allocation the output buffer (in shared memory if multi-threaded) and
@@ -129,6 +147,18 @@ H_PTR havege_create(             /* RETURN: app state    */
    h->havege_opts     = params->options;
    h->i_collectSz     = params->collectSize==0? NDSIZECOLLECT : params->collectSize;
    h->i_readSz        = sz;
+   h->pool_capacity   = h->i_collectSz;
+   h->pool_strength   = params->strength;
+   if (H_STRENGTH_DEFAULT == h->pool_strength) {
+      H_UINT option_strength =
+         (params->options & H_POOL_STRENGTH_MASK) >> H_POOL_STRENGTH_SHIFT;
+      h->pool_strength = option_strength;
+      }
+   h->pool_strength   = (H_UINT)havege_pool_resolve_strength(
+                           (H_ENTROPY_STRENGTH)h->pool_strength, H_STRENGTH_NORMAL);
+   h->pool_block_timeout = params->blockTimeout;
+   h->alert_msg       = params->alert_out != 0? params->alert_out : params->msg_out;
+   havege_pool_configure(h, params->poolLowWater, params->poolHighWater);
    h->tuneData        = env;
    h->cpu             = &env->cpus[env->a_cpu];
    h->instCache       = &env->caches[env->i_tune];
@@ -229,34 +259,437 @@ void havege_destroy(       /* RETURN: none            */
       }
 }
 /**
- * Read random words. In the single-collector case, input is read by the calling
- * the collection method directly. In the multi-collector case, the request info is
- * signaled to the collector last read and the caller waits for a completion signal.
+ * The water level state machine is the single place where level, thresholds
+ * and state meet. Keeping it as a pure function makes the inclusive boundary
+ * behaviour explicit and cheap enough for the per-take path.
+ */
+H_POOL_STATE havege_pool_classify(
+   H_UINT level,
+   H_UINT low_water,
+   H_UINT high_water)
+{
+   if (0 == level)
+      return H_POOL_STATE_EMPTY;
+   if (level >= high_water)
+      return H_POOL_STATE_READY;
+   if (level >= low_water)
+      return H_POOL_STATE_LOW;
+   return H_POOL_STATE_CRITICAL;
+}
+
+static const char *havege_pool_state_name(H_UINT state)
+{
+   switch (state) {
+      case H_POOL_STATE_EMPTY:    return "empty";
+      case H_POOL_STATE_CRITICAL: return "critical";
+      case H_POOL_STATE_LOW:      return "low";
+      case H_POOL_STATE_READY:    return "ready";
+      case H_POOL_STATE_BLOCKED:  return "blocked";
+      default:                    return "undefined";
+      }
+}
+
+static H_UINT havege_pool_low_default(H_UINT capacity)
+{
+   return capacity < 8 ? 1 : capacity / 8;
+}
+
+static H_UINT havege_pool_high_default(H_UINT capacity, H_UINT low)
+{
+   H_UINT high = capacity < 2 ? capacity : capacity / 2;
+   return high < low ? low : high;
+}
+
+static H_ENTROPY_STRENGTH havege_pool_resolve_strength(
+   H_ENTROPY_STRENGTH strength,
+   H_UINT fallback)
+{
+   if (H_STRENGTH_DEFAULT == strength) {
+      if (fallback > H_STRENGTH_DEFAULT && fallback <= H_STRENGTH_STRICT)
+         return (H_ENTROPY_STRENGTH) fallback;
+      return H_STRENGTH_NORMAL;
+      }
+   if ((H_UINT)strength > H_STRENGTH_STRICT)
+      return H_STRENGTH_NORMAL;
+   return strength;
+}
+
+static H_UINT havege_pool_required(
+   H_ENTROPY_STRENGTH strength,
+   H_UINT low,
+   H_UINT high)
+{
+   switch (strength) {
+      case H_STRENGTH_BEST_EFFORT: return 1;
+      case H_STRENGTH_HIGH:
+      case H_STRENGTH_STRICT:      return high;
+      case H_STRENGTH_NORMAL:
+      default:                     return low;
+      }
+}
+
+static void havege_pool_refresh(
+   H_PTR h_ptr,
+   H_UINT level)
+{
+   H_UINT         old_state;
+   H_UINT         low;
+   H_UINT         high;
+   H_UINT         capacity;
+   H_POOL_STATE   new_state;
+
+   low      = HP_LOAD(&h_ptr->pool_low);
+   high     = HP_LOAD(&h_ptr->pool_high);
+   capacity = HP_LOAD(&h_ptr->pool_capacity);
+   if (capacity > 0 && level > capacity)
+      level = capacity;
+   HP_STORE(&h_ptr->pool_level, level);
+   old_state = HP_LOAD(&h_ptr->pool_state);
+   new_state = havege_pool_classify(level, low, high);
+   HP_STORE(&h_ptr->pool_state, (H_UINT)new_state);
+   if (old_state != H_POOL_UNDEFINED &&
+       (H_UINT)new_state < old_state &&
+       new_state <= H_POOL_STATE_CRITICAL &&
+       new_state != H_POOL_STATE_BLOCKED) {
+      H_UINT alerts = HP_ADD(&h_ptr->pool_alerts, 1);
+      if (NULL != h_ptr->alert_msg &&
+          (1 == alerts || 0 == (alerts % H_POOL_ALERT_INTERVAL)))
+         (*h_ptr->alert_msg)(
+            "havege: entropy pool %s: water level %u/%u words "
+            "(low %u, high %u, alerts %u), callers below threshold are degraded\n",
+            havege_pool_state_name((H_UINT)new_state),
+            level, capacity, low, high, alerts);
+      }
+}
+
+static void havege_pool_alert_blocked(
+   H_PTR h_ptr,
+   H_UINT level,
+   H_ENTROPY_STRENGTH strength)
+{
+   if (NULL != h_ptr->alert_msg)
+      (*h_ptr->alert_msg)(
+         "havege: entropy pool blocked: water level %u/%u words, "
+         "requested strength %u not available\n",
+         level, HP_LOAD(&h_ptr->pool_capacity), (H_UINT)strength);
+}
+
+/**
+ * Called for every word leaving the collector. This is deliberately tiny and
+ * lock free; concurrent takes are serialized at the collector boundary.
+ */
+void havege_pool_note_take(
+   H_PTR h_ptr,
+   H_UINT level,
+   H_ENTROPY_STRENGTH strength)
+{
+   H_UINT low   = HP_LOAD(&h_ptr->pool_low);
+
+   (void)strength;
+   HP_STORE(&h_ptr->pool_blocked, 0);
+   if (level < low)
+      HP_STORE(&h_ptr->pool_degraded, 1);
+   havege_pool_refresh(h_ptr, level);
+}
+
+H_UINT havege_pool_level(H_PTR h_ptr)
+{
+   return NULL == h_ptr ? 0 : HP_LOAD(&h_ptr->pool_level);
+}
+
+H_UINT havege_pool_capacity(H_PTR h_ptr)
+{
+   return NULL == h_ptr ? 0 : HP_LOAD(&h_ptr->pool_capacity);
+}
+
+H_POOL_STATE havege_pool_state(H_PTR h_ptr)
+{
+   H_UINT level;
+   H_UINT low;
+   H_UINT high;
+
+   if (NULL == h_ptr)
+      return H_POOL_UNDEFINED;
+   level = HP_LOAD(&h_ptr->pool_level);
+   low   = HP_LOAD(&h_ptr->pool_low);
+   high  = HP_LOAD(&h_ptr->pool_high);
+   if (HP_LOAD(&h_ptr->pool_blocked) && level < high)
+      return H_POOL_STATE_BLOCKED;
+   return havege_pool_classify(level, low, high);
+}
+
+int havege_pool_status(H_PTR h_ptr, H_POOL_STATUS *status)
+{
+   H_UINT level;
+   H_UINT low;
+   H_UINT high;
+
+   if (NULL == h_ptr || NULL == status)
+      return 0;
+   level = HP_LOAD(&h_ptr->pool_level);
+   low   = HP_LOAD(&h_ptr->pool_low);
+   high  = HP_LOAD(&h_ptr->pool_high);
+   memset(status, 0, sizeof(*status));
+   status->level       = level;
+   status->capacity    = HP_LOAD(&h_ptr->pool_capacity);
+   status->low_water   = low;
+   status->high_water  = high;
+   status->state       = (H_UINT)havege_pool_state(h_ptr);
+   status->strength    = HP_LOAD(&h_ptr->pool_strength);
+   status->degraded    = HP_LOAD(&h_ptr->pool_degraded);
+   status->blocked     = HP_LOAD(&h_ptr->pool_blocked);
+   status->alerts      = HP_LOAD(&h_ptr->pool_alerts);
+   status->refills     = HP_LOAD(&h_ptr->pool_refills);
+   return 1;
+}
+
+int havege_pool_configure(
+   H_PTR h_ptr,
+   H_UINT low_water,
+   H_UINT high_water)
+{
+   H_UINT capacity;
+
+   if (NULL == h_ptr)
+      return 0;
+   capacity = HP_LOAD(&h_ptr->pool_capacity);
+   if (0 == capacity)
+      capacity = 1;
+   if (0 == low_water)
+      low_water = havege_pool_low_default(capacity);
+   if (low_water > capacity)
+      low_water = capacity;
+   if (0 == high_water)
+      high_water = havege_pool_high_default(capacity, low_water);
+   if (high_water < low_water)
+      high_water = low_water;
+   if (high_water > capacity)
+      high_water = capacity;
+   HP_STORE(&h_ptr->pool_low, low_water);
+   HP_STORE(&h_ptr->pool_high, high_water);
+   havege_pool_refresh(h_ptr, HP_LOAD(&h_ptr->pool_level));
+   return 1;
+}
+
+int havege_pool_set_strength(
+   H_PTR h_ptr,
+   H_ENTROPY_STRENGTH strength)
+{
+   if (NULL == h_ptr)
+      return 0;
+   HP_STORE(&h_ptr->pool_strength,
+      (H_UINT)havege_pool_resolve_strength(strength, H_STRENGTH_NORMAL));
+   return 1;
+}
+
+int havege_pool_would_block(
+   H_PTR h_ptr,
+   H_UINT need,
+   H_ENTROPY_STRENGTH strength)
+{
+   H_UINT level;
+   H_UINT required;
+   H_ENTROPY_STRENGTH effective;
+
+   if (NULL == h_ptr || 0 == need)
+      return 0;
+   level     = HP_LOAD(&h_ptr->pool_level);
+   effective = havege_pool_resolve_strength(strength,
+                  HP_LOAD(&h_ptr->pool_strength));
+   required  = havege_pool_required(effective,
+                  HP_LOAD(&h_ptr->pool_low), HP_LOAD(&h_ptr->pool_high));
+   return (level < required || level < need) ? 1 : 0;
+}
+
+/**
+ * Read random words with an explicit strength declaration. In the
+ * single-collector case, input is read by the calling collection method
+ * directly. In the multi-collector case, the request info is signaled to the
+ * collector last read and the caller waits for a completion signal.
+ */
+int havege_rng_ex(         /* RETURN: number words read     */
+  H_PTR h,                 /* IN-OUT: app state             */
+  H_UINT *buffer,          /* OUT: read buffer              */
+  H_UINT sz,               /* IN: number words to read      */
+  H_ENTROPY_STRENGTH strength,
+  H_RNG_STATUS *status)
+{
+   H_UINT level;
+   H_UINT required;
+   H_UINT low;
+   H_UINT high;
+   H_UINT i;
+   H_UINT degraded;
+   H_UINT blocked;
+   H_UINT result = H_NOERR;
+   H_ENTROPY_STRENGTH effective;
+
+   if (NULL == h || (NULL == buffer && sz > 0)) {
+      if (NULL != h)
+         h->error = H_NOBUF;
+      return -1;
+      }
+   effective = havege_pool_resolve_strength(strength,
+                  HP_LOAD(&h->pool_strength));
+   if (NULL != status) {
+      memset(status, 0, sizeof(*status));
+      status->requested = sz;
+      status->strength  = (H_UINT)effective;
+      }
+   if (0 == sz)
+      return 0;
+
+#if NUMBER_CORES>1
+   if (NULL == h->collector && NULL != h->threads) {
+      H_THREAD *t = (H_THREAD *) h->threads;
+
+      low      = HP_LOAD(&h->pool_low);
+      high     = HP_LOAD(&h->pool_high);
+      level    = HP_LOAD(&h->pool_level);
+      required = havege_pool_required(effective, low, high);
+      if (NULL != status) {
+         status->level     = level;
+         status->threshold = required;
+         status->state     = (H_UINT)havege_pool_classify(level, low, high);
+         }
+      blocked  = 0;
+      degraded = (level < low) ? 1 : 0;
+      t->mode  = 0;
+      if (level < required) {
+         HP_STORE(&h->pool_blocked, 1);
+         if (H_STRENGTH_STRICT == effective) {
+            h->error = H_EBLOCKED;
+            return -1;
+            }
+         if (H_STRENGTH_HIGH == effective) {
+            blocked = 1;
+            degraded = 0;
+            t->mode = 1;
+            }
+         }
+      else HP_STORE(&h->pool_blocked, 0);
+      if (H_STRENGTH_STRICT == effective && level < sz) {
+         HP_STORE(&h->pool_blocked, 1);
+         h->error = H_EBLOCKED;
+         return -1;
+         }
+      HP_STORE(&h->pool_degraded, degraded);
+      t->count = sz;
+      t->out   = buffer;
+      if (0!=sem_post(&t->flags[t->last]))
+         h->error = H_NORQST;
+      else if (0!=sem_wait(&t->flags[h->n_cores]))
+         h->error = H_NOCOMP;
+      else if (H_NOERR != t->fatal)
+         h->error = t->fatal;
+      if (H_NOERR != h->error)
+         t->mode = 0;
+      if (H_NOERR == h->error) {
+         H_UINT capacity = HP_LOAD(&h->pool_capacity);
+         if (sz >= capacity)
+            level = 0;
+         else
+            level = capacity - sz;
+         havege_pool_refresh(h, level);
+         HP_STORE(&h->pool_blocked, 0);
+         if (NULL != status) {
+            status->delivered = sz;
+            status->degraded  = degraded;
+            status->blocked   = blocked;
+            }
+         return (int) sz;
+         }
+      result = h->error;
+      return -1;
+      }
+#endif
+   if (NULL == h->collector) {
+      h->error = H_NOINIT;
+      return -1;
+      }
+   {
+      H_COLLECT *h_ctxt = (H_COLLECT *) h->collector;
+
+      low      = HP_LOAD(&h->pool_low);
+      high     = HP_LOAD(&h->pool_high);
+      required = havege_pool_required(effective, low, high);
+      havege_ndlock(h_ctxt);
+      HP_STORE(&h->pool_degraded, 0);
+      HP_STORE(&h->pool_blocked, 0);
+      level = HP_LOAD(&h->pool_level);
+      blocked = 0;
+      if (NULL != status) {
+         status->level     = level;
+         status->threshold = required;
+         status->state     = (H_UINT)havege_pool_classify(level, low, high);
+         }
+      if (H_STRENGTH_STRICT == effective &&
+          (level < required || level < sz)) {
+         HP_STORE(&h->pool_blocked, 1);
+         havege_pool_alert_blocked(h, level, effective);
+         havege_ndunlock(h_ctxt);
+         h->error = H_EBLOCKED;
+         if (NULL != status)
+            status->blocked = 1;
+         return -1;
+         }
+      if (H_STRENGTH_HIGH == effective && level < required) {
+         HP_STORE(&h->pool_blocked, 1);
+         blocked = 1;
+         if (havege_ndrefresh(h_ctxt)) {
+            havege_pool_alert_blocked(h, HP_LOAD(&h->pool_level), effective);
+            havege_ndunlock(h_ctxt);
+            h->error = h_ctxt->havege_err;
+            return -1;
+            }
+         level = HP_LOAD(&h->pool_level);
+         if (level < required) {
+            havege_pool_alert_blocked(h, level, effective);
+            havege_ndunlock(h_ctxt);
+            h->error = H_ELOWENTROPY;
+            if (NULL != status)
+               status->blocked = 1;
+            return -1;
+            }
+         }
+      degraded = (level < low) ? 1 : 0;
+      for(i=0;i<sz;i++)
+         buffer[i] = havege_ndread_locked(h_ctxt);
+      h->error = h_ctxt->havege_err;
+      result = h->error;
+      HP_STORE(&h->pool_degraded, degraded);
+      HP_STORE(&h->pool_blocked, 0);
+      if (NULL != status) {
+         status->delivered = i;
+         status->degraded  = degraded;
+         status->blocked   = blocked;
+         }
+      havege_ndunlock(h_ctxt);
+      }
+   return H_NOERR == result ? (int) sz : -1;
+}
+
+int havege_rng_strength(
+   H_PTR h,
+   H_UINT *buffer,
+   H_UINT sz,
+   H_ENTROPY_STRENGTH strength,
+   H_RNG_STATUS *status)
+{
+   return havege_rng_ex(h, buffer, sz, strength, status);
+}
+
+/**
+ * Historic entry point. The request uses the strength configured on the handle
+ * (H_STRENGTH_NORMAL by default) and never fails merely because data had to be
+ * served below the watermark; such output is flagged as degraded.
  */
 int havege_rng(            /* RETURN: number words read     */
   H_PTR h,                 /* IN-OUT: app state             */
   H_UINT *buffer,          /* OUT: read buffer              */
   H_UINT sz)               /* IN: number words to read      */
 {
-#if NUMBER_CORES>1
-   H_THREAD    *t = (H_THREAD *) h->threads;
-
-   t->count = sz;
-   t->out   = buffer;
-   if (0!=sem_post(&t->flags[t->last]))
-      h->error = H_NORQST;
-   else if (0!=sem_wait(&t->flags[h->n_cores]))
-      h->error = H_NOCOMP;
-   else if (H_NOERR != t->fatal)
-      h->error = t->fatal;
-#else
-   H_UINT i;
-
-   for(i=0;i<sz;i++)
-      buffer[i] = havege_ndread((H_COLLECT *)h->collector);
-   h->error = ((H_COLLECT *)h->collector)->havege_err;
-#endif
-   return h->error==(H_UINT)H_NOERR? (int) sz : -1;
+   return havege_rng_ex(h, buffer, sz, H_STRENGTH_DEFAULT, NULL);
 }
 /**
  * Start the entropy collector.
@@ -304,6 +737,14 @@ void havege_status(        /* RETURN: none     */
          memcpy(h_sts->n_tests, ps->meters, (H_OLT_PROD_B_P+1) * sizeof(H_UINT));
          h_sts->last_test8     = ps->lastCoron;
          }
+      h_sts->pool_level     = HP_LOAD(&h_ptr->pool_level);
+      h_sts->pool_capacity  = HP_LOAD(&h_ptr->pool_capacity);
+      h_sts->pool_low       = HP_LOAD(&h_ptr->pool_low);
+      h_sts->pool_high      = HP_LOAD(&h_ptr->pool_high);
+      h_sts->pool_state     = (H_UINT)havege_pool_state(h_ptr);
+      h_sts->pool_degraded  = HP_LOAD(&h_ptr->pool_degraded);
+      h_sts->pool_blocked   = HP_LOAD(&h_ptr->pool_blocked);
+      h_sts->pool_alerts    = HP_LOAD(&h_ptr->pool_alerts);
       }
 }
 /**
@@ -385,14 +826,43 @@ int  havege_status_dump(   /* RETURN: output length   */
                      break;
                   factor[1] /= 1024.0;
                   }
-               n = snprintf(buf, len, "fills: %u, generated: %.4g %c bytes, RNDADDENTROPY: %.4g %c bytes",
+               if (0 == units[i[0]])
+                  i[0] = 3;
+               if (0 == units[i[1]])
+                  i[1] = 3;
+               n = snprintf(buf, len, "fills: %u, generated: %.4g %c bytes, RNDADDENTROPY: %.4g %c bytes, "
+                  "pool: %u/%u words (low %u high %u) state %s degraded %u blocked %u alerts %u",
                   hptr->n_fills,
                   sz / factor[0],
                   units[i[0]],
                   ent / factor[1],
-                  units[i[1]]
+                  units[i[1]],
+                  status.pool_level,
+                  status.pool_capacity,
+                  status.pool_low,
+                  status.pool_high,
+                  havege_pool_state_name(status.pool_state),
+                  status.pool_degraded,
+                  status.pool_blocked,
+                  status.pool_alerts
                   );
             }
+            break;
+         case H_SD_TOPIC_POOL:
+            n = snprintf(buf, len,
+               "pool: %u/%u words (low %u high %u) state %s strength %u "
+               "degraded %u blocked %u alerts %u refills %u",
+               status.pool_level,
+               status.pool_capacity,
+               status.pool_low,
+               status.pool_high,
+               havege_pool_state_name(status.pool_state),
+               HP_LOAD(&hptr->pool_strength),
+               status.pool_degraded,
+               status.pool_blocked,
+               status.pool_alerts,
+               hptr->pool_refills
+               );
             break;
          }
       }
@@ -541,6 +1011,12 @@ static int havege_rngChild(/* RETURN: none         */
                   exit(0);
                   }
                thds->last = cNumber;
+               if (0 != thds->mode) {
+                  havege_ndlock(h_ctxt);
+                  (void)havege_ndrefresh(h_ctxt);
+                  havege_ndunlock(h_ctxt);
+                  thds->mode = 0;
+                  }
                r = h_ctxt->havege_szFill - h_ctxt->havege_nptr;
                if (thds->count < r)
                   r = thds->count;
