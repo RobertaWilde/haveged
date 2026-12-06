@@ -1,6 +1,8 @@
 .TH libhavege 3  "February 10, 2014" "version 1.1" "LIBRARY FUNCTIONS"
 .SH NAME
-libhavege, havege_create, havege_run, havege_rng, havege_destroy, havege_status, havege_status_dump, havege_version \- haveged RNG
+libhavege, havege_create, havege_run, havege_rng, havege_reparent,
+havege_fork_check, havege_reseed, havege_seed_status, havege_destroy,
+havege_status, havege_status_dump, havege_version \- haveged RNG
 .SH SYNOPSIS
 .HP
 .P
@@ -63,8 +65,16 @@ Read random bytes from an active anchor. The RNG must have been previously
 readied by a call to havege_run(). The read must take place within the allocated
 buffer, hptr->io_buf. The range specified is the number of H_UINT to read. If
 the multi-core option is used, this buffer is memory mapped between collectors.
+Before the first word is returned, the library validates the process-bound
+seed record (see
+.B FORK SAFETY
+below). If the calling process inherited the record through fork(), the
+inherited collector is discarded and a fresh seed generation is created for
+the child before any parent-state word is returned. A failed reseed returns -1
+with the underlying error, or H_NOTSEED when no more specific cause is
+available; the inherited sequence is never used as a fallback.
 Possible error values: H_NOERR, H_NOTESRUN, H_NOPOST, H_NODONE, H_NORQST,
-H_NOCOMP, H_EXIT
+H_NOCOMP, H_EXIT, H_NOTSEED
 
 .P
 .BI "int havege_run(H_PTR " hptr ");"
@@ -74,6 +84,77 @@ member of the handle is H_NOERR. A failed handle should be disposed of by a call
 to havege_destroy(). Possible error values: H_NOERR, H_NOCOLLECT, H_NOWALK,
 H_NOTESTMEM, H_NOTASK, H_NOTESTTOT, H_NOWAIT, H_NOTIMER, and any havege_rng()
 error.
+
+.P
+.BI "int havege_fork_check(H_PTR " hptr ");"
+
+Validate the process-bound "process / seed generation / parent process
+identifier" record immediately. Returns 0 when the current process already
+owns the seed, 1 when an inherited fork record was detected and successfully
+replaced by a new seed generation, and -1 when an inherited record was found
+but reseeding failed. havege_rng() performs this check automatically before
+its first take, so applications that only use havege_rng() need no explicit
+call. The check is a single getpid() comparison and stays O(1) regardless of
+the number of fork() calls made in the owning process.
+
+.P
+.BI "int havege_reseed(H_PTR " hptr ");"
+
+Destroy the current collector and create a new seed generation in the calling
+process. The inherited collector is destroyed before the replacement is
+created, so a failure cannot fall back to the parent's random sequence.
+Returns 0 on success and -1 on failure; hptr->error and the
+.I last_error
+field of H_SEED_STATUS hold the cause. In the experimental multi-collector
+build (--enable-threads), the process that owns the shared collector fleet
+cannot replace the fleet in place and receives -1/H_NOTSEED; a forked child
+of that owner instead switches to a private reseeded collector automatically.
+
+.P
+.BI "int havege_seed_status(H_PTR " hptr ", H_SEED_STATUS " *status ");"
+
+Copy the current
+.B H_SEED_RECORD
+(\fIprocess_id\fP, \fIseed_generation\fP, \fIparent_pid\fP) together with the
+fork-safety counters
+.I inherited, reseeded, failed, unreset
+and
+.I last_error
+into
+.IR status .
+Returns 1 on success and 0 for a NULL handle or output pointer. The
+.I unreset
+flag remains set after a failed child reseed, making inherited state that
+could not be replaced externally visible.
+
+.P
+.SH FORK SAFETY
+.P
+Each anchor carries a
+.B H_SEED_RECORD
+that binds a seed generation to the process that created its collector. The
+record is initialized by havege_create() with the creator's pid and
+seed_generation 0; the first successful havege_run() (or a reseed) commits
+generation 1. Because fork(2) copies the anchor and its collector state, a
+child starts with the parent's record and RNG state. On the first
+havege_rng() call the library compares getpid() with
+.IR record.process_id :
+a match means the record is current; a mismatch means the state was inherited.
+The child then destroys the inherited collector, builds a replacement whose
+walk table is mixed from the child pid, the owning parent pid, the new
+generation and allocation identity, and commits a new record whose
+.I parent_pid
+names the process that owned the inherited state and whose generation is the
+inherited generation plus one. Consecutive forks that have not yet taken data
+all inherit the same pre-reset record and therefore each commit the same
+relative next generation while producing independent streams. After
+exec(3) the image is fresh: a new anchor starts at generation 1 with zero
+inheritance counters. If reseeding fails (for example because allocation is
+denied by an rlimit), the old record is left unchanged, the
+.I failed
+counter and error are recorded and
+.I unreset
+stays set until a later reseed succeeds.
 
 .P
 .BI "void havege_status(H_PTR " hptr ", H_STATUS " hsts ");"

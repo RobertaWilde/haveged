@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "havegecollect.h"
 #include "havegetest.h"
 #include "havegetune.h"
@@ -137,6 +138,7 @@ inline static H_UINT ror32(const H_UINT value, const H_UINT shift) {
  * Local prototypes
  */
 static LOOP_BRANCH havege_cp(H_COLLECT *h_ctxt, H_UINT i, H_UINT n, char *p);
+static void havege_seed_mix_walk(H_PTR h_ptr, H_COLLECT *h_ctxt, H_UINT nCollector);
 /**
  * Protect the collection mechanism against ever-increasing gcc optimization
  */
@@ -146,6 +148,56 @@ static int havege_gather(H_COLLECT * h_ctxt) __attribute__((optimize(1)));
 static int  havege_gather(H_COLLECT * h_ctxt);
 #endif
 static void havege_ndinit(H_PTR h_ptr, struct h_collect *h_ctxt);
+
+/**
+ * SplitMix64 used to derive a process/generation-specific initial walk
+ * table.  The walk table is permuted by every collection step using the
+ * hardware clock, but starting from seed material bound to the process,
+ * seed generation and inherited parent identity ensures a forked child that
+ * reseeds does not restart from the exact table copied from its parent.
+ */
+static H_UINT havege_seed_next(
+   uint64_t *state)
+{
+   uint64_t z;
+
+   *state += UINT64_C(0x9e3779b97f4a7c15);
+   z = *state;
+   z = (z ^ (z >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+   z = (z ^ (z >> 27)) * UINT64_C(0x94d049bb133111eb);
+   z ^= z >> 31;
+   return (H_UINT)(z ^ (z >> 32));
+}
+
+static void havege_seed_mix_walk(
+   H_PTR h_ptr,
+   H_COLLECT *h_ctxt,
+   H_UINT nCollector)
+{
+   pid_t    pid = getpid();
+   pid_t    lineage;
+   uint64_t state;
+   H_UINT  *walk;
+   H_UINT   words;
+   H_UINT   i;
+
+   /*
+    * parent_pid in the seed record identifies the owner of the inherited
+    * state; when the record already belongs to this process (initial setup),
+    * use the real parent process identifier.
+    */
+   lineage = h_ptr->seed_record.process_id;
+   if (lineage == pid)
+      lineage = getppid();
+   state  = ((uint64_t)(uint32_t)pid << 32) ^ (uint32_t)lineage;
+   state ^= (uint64_t)(h_ptr->seed_record.seed_generation + 1) << 16;
+   state ^= (uint64_t)nCollector;
+   state ^= (uint64_t)(uintptr_t)h_ptr ^ (uint64_t)(uintptr_t)h_ctxt;
+   walk   = (H_UINT *)h_ctxt->havege_extra;
+   words  = h_ctxt->havege_andpt + 4097;
+   for (i = 0; i < words; i++)
+      walk[i] = havege_seed_next(&state);
+}
 
 /**
  * Create a collector
@@ -185,6 +237,7 @@ H_COLLECT *havege_ndcreate(/* RETURN: NULL on failure          */
          h_ctxt->havege_extra = p;
          offs = (H_UINT)((((unsigned long)&p[4096])&0xfff)/sizeof(H_UINT));
          PWALK = &p[4096-offs];
+         havege_seed_mix_walk(h_ptr, h_ctxt, nCollector);
          /**
           * Warm up the generator, running the startup tests
           */

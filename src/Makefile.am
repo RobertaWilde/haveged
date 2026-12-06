@@ -29,6 +29,13 @@ pkginclude_HEADERS = havege.h
 haveged_SOURCES = haveged.c haveged.h havegecmd.c havegecmd.h
 
 haveged_LDADD = @HA_LDFLAGS@ libhavege.la
+
+check_PROGRAMS = havegeforktest
+havegeforktest_SOURCES = havegeforktest.c
+havegeforktest_LDADD = @HA_LDFLAGS@ libhavege.la
+
+check-local:
+	./havegeforktest$(EXEEXT)
 ##libtool_end##
 
 MAINTAINERCLEANFILES = Makefile.in

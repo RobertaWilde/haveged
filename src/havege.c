@@ -127,6 +127,15 @@ H_PTR havege_create(             /* RETURN: app state    */
    h->inject          = params->injection;
    h->n_cores         = n;
    h->havege_opts     = params->options;
+   /*
+    * Process-bound seed identity.  generation 0 means "not committed yet";
+    * the first successful collector creation commits generation 1 in the
+    * process that actually runs the RNG (which may differ from the creator
+    * after daemonize()/fork()).
+    */
+   h->seed_record.process_id      = getpid();
+   h->seed_record.seed_generation = 0;
+   h->seed_record.parent_pid      = getppid();
    h->i_collectSz     = params->collectSize==0? NDSIZECOLLECT : params->collectSize;
    h->i_readSz        = sz;
    h->tuneData        = env;
@@ -196,6 +205,138 @@ void havege_reparent(
 #pragma GCC diagnostic pop
 
 /**
+ * Commit a newly created collector as the current seed generation.
+ *
+ * When the calling process already owns the record (normal create/run in the
+ * same process, or an explicit in-process havege_reseed()), the generation
+ * advances by one.  When the pid differs (a forked child, or a daemon that
+ * survived the daemonize() fork sequence), the old owner pid is recorded as
+ * parent_pid: it identifies the process from which the seed state was
+ * inherited.  The record is only committed after a collector was successfully
+ * created, so a failed reseed leaves the inherited record untouched.
+ */
+static void havege_seed_commit(
+  H_PTR h)
+{
+   pid_t now = getpid();
+
+   if (now != h->seed_record.process_id) {
+      h->seed_record.parent_pid      = h->seed_record.process_id;
+      h->seed_record.process_id       = now;
+      h->seed_record.seed_generation += 1;
+      }
+   else if (0 == h->seed_record.seed_generation) {
+      h->seed_record.parent_pid       = getppid();
+      h->seed_record.seed_generation  = 1;
+      }
+   else {
+      h->seed_record.seed_generation += 1;
+      }
+   h->seed_unreset = 0;
+}
+
+/**
+ * Copy the process-bound seed record and fork-safety counters.
+ */
+int havege_seed_status(
+  H_PTR hptr,
+  H_SEED_STATUS *status)
+{
+   if (NULL == hptr || NULL == status)
+      return 0;
+   status->record     = hptr->seed_record;
+   status->inherited  = hptr->seed_inherited;
+   status->reseeded   = hptr->seed_reseeded;
+   status->failed     = hptr->seed_failed;
+   status->unreset    = hptr->seed_unreset;
+   status->last_error = hptr->seed_error;
+   return 1;
+}
+
+/**
+ * Replace the current collector with a freshly seeded one in the calling
+ * process.  The inherited collector is destroyed first; the new collector is
+ * created with seed material bound to the current process and generation.
+ */
+int havege_reseed(
+  H_PTR hptr)
+{
+   H_COLLECT *old_collector;
+   H_COLLECT *fresh;
+
+   if (NULL == hptr)
+      return -1;
+#if NUMBER_CORES>1
+   /*
+    * In the multi-collector build the anchor drives a fleet of collector
+    * processes through shared semaphores.  The fleet owner cannot replace
+    * itself through the single-collector path; a forked test/application
+    * child is not the owner (its pid differs from threads->main) and gets a
+    * private local collector instead.
+    */
+   {
+      H_THREAD *threads = (H_THREAD *)hptr->threads;
+
+      if (NULL != threads && getpid() == threads->main) {
+         hptr->error      = H_NOTSEED;
+         hptr->seed_error = H_NOTSEED;
+         hptr->seed_failed += 1;
+         return -1;
+         }
+      }
+#endif
+   old_collector = (H_COLLECT *)hptr->collector;
+   if (NULL != old_collector) {
+      hptr->collector = NULL;
+      havege_nddestroy(old_collector);
+      }
+   hptr->error = H_NOERR;
+   fresh = havege_ndcreate(hptr, 0);
+   if (NULL == fresh) {
+      if (H_NOERR == hptr->error)
+         hptr->error = H_NOTSEED;
+      hptr->seed_error  = hptr->error;
+      hptr->seed_failed += 1;
+      hptr->seed_unreset = 1;
+      return -1;
+      }
+   hptr->collector = fresh;
+   havege_seed_commit(hptr);
+   hptr->seed_reseeded += 1;
+   return 0;
+}
+
+/**
+ * Lazily validate the process-bound seed record before output is fetched.
+ * The check is a single getpid() comparison and therefore stays O(1) even
+ * after tens of thousands of fork() calls in the owning process.
+ */
+int havege_fork_check(
+  H_PTR hptr)
+{
+   pid_t pid;
+
+   if (NULL == hptr)
+      return -1;
+   pid = getpid();
+   if (pid == hptr->seed_record.process_id)
+      return 0;
+   /*
+    * The record was inherited through fork() (or a fork-based daemon
+    * transition) and still names the originating process.  Count the
+    * inheritance once per unresolved record; repeated fetches after a failed
+    * reset must not inflate the detection counter.
+    */
+   if (0 == hptr->seed_unreset) {
+      hptr->seed_inherited += 1;
+      hptr->seed_unreset   = 1;
+      }
+   if (0 != havege_reseed(hptr))
+      return -1;
+   return 1;
+}
+
+/**
  * Destructor. In a multi-collector build, this method should be called from a signal handler
  * to avoid creating processes.
  */
@@ -206,11 +347,27 @@ void havege_destroy(       /* RETURN: none            */
       H_COLLECT *htemp;
       void *temp;
 #if NUMBER_CORES>1
-      if (!havege_exit(hptr))
+      H_THREAD *threads = (H_THREAD *)hptr->threads;
+      int detached = NULL != threads && getpid() != threads->main;
+
+      /*
+       * A forked child that performed its own seed reset owns a private
+       * local collector but must not signal or reap the parent's collector
+       * fleet through the inherited shared semaphores.
+       */
+      if (!detached && !havege_exit(hptr))
          return;           /* only main thread continues  */
 #endif
       if (0 != (temp=hptr->io_buf)) {
          hptr->io_buf = 0;
+#if NUMBER_CORES>1
+         if (detached) {
+            (void)munmap(temp, hptr->m_sz);
+            hptr->m_sz = 0;
+            hptr->threads = NULL;
+            }
+         else
+#endif
          free(temp);
          }
 #ifdef ONLINE_TESTS_ENABLE
@@ -238,23 +395,47 @@ int havege_rng(            /* RETURN: number words read     */
   H_UINT *buffer,          /* OUT: read buffer              */
   H_UINT sz)               /* IN: number words to read      */
 {
+   /*
+    * First-fetch validation of the process / generation / parent-pid record.
+    * In the owning process this is one getpid() comparison; in a forked
+    * child it triggers the mandatory re-seed before any output is taken.
+    */
+   if (havege_fork_check(h) < 0)
+      return -1;
+   h->error = H_NOERR;
 #if NUMBER_CORES>1
    H_THREAD    *t = (H_THREAD *) h->threads;
 
-   t->count = sz;
-   t->out   = buffer;
-   if (0!=sem_post(&t->flags[t->last]))
-      h->error = H_NORQST;
-   else if (0!=sem_wait(&t->flags[h->n_cores]))
-      h->error = H_NOCOMP;
-   else if (H_NOERR != t->fatal)
-      h->error = t->fatal;
+   if (NULL != h->collector) {
+      /* Forked child that reset to a private local collector. */
+      H_COLLECT *collector = (H_COLLECT *)h->collector;
+      H_UINT i;
+
+      for(i=0;i<sz;i++)
+         buffer[i] = havege_ndread(collector);
+      h->error = collector->havege_err;
+      }
+   else {
+      t->count = sz;
+      t->out   = buffer;
+      if (0!=sem_post(&t->flags[t->last]))
+         h->error = H_NORQST;
+      else if (0!=sem_wait(&t->flags[h->n_cores]))
+         h->error = H_NOCOMP;
+      else if (H_NOERR != t->fatal)
+         h->error = t->fatal;
+      }
 #else
+   H_COLLECT *collector = (H_COLLECT *)h->collector;
    H_UINT i;
 
+   if (NULL == collector) {
+      h->error = H_NOTSEED;
+      return -1;
+      }
    for(i=0;i<sz;i++)
-      buffer[i] = havege_ndread((H_COLLECT *)h->collector);
-   h->error = ((H_COLLECT *)h->collector)->havege_err;
+      buffer[i] = havege_ndread(collector);
+   h->error = collector->havege_err;
 #endif
    return h->error==(H_UINT)H_NOERR? (int) sz : -1;
 }
@@ -270,9 +451,11 @@ int havege_run(            /* RETURN: NZ on failure   */
    for(i = 0; i < h->n_cores;i++)
       if (0 == havege_rngChild(h, i))
          return 1;
+   havege_seed_commit(h);
 #else
    if (NULL==(h->collector = havege_ndcreate(h, i)))
       return 1;
+   havege_seed_commit(h);
 #endif
    return 0;
 }

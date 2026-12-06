@@ -23,6 +23,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <sys/types.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -37,6 +38,43 @@ extern "C" {
  */
 #define  H_UINT   uint32_t
 #define  H_UINT8  uint8_t
+/**
+ * Process-bound seed identity record.
+ *
+ * A HAVEGE anchor owns a seed generation that is only valid inside the
+ * process which created it.  The record carried in every anchor is the
+ * structural link between a process, its seed generation and the process
+ * identifier from which that seed state was inherited:
+ *
+ *   process_id      - pid of the process currently owning the seed
+ *   seed_generation - monotonic generation of the seed (starts at 1)
+ *   parent_pid      - pid of the process that owned the inherited state
+ *                     when a fork/exec lineage was crossed, otherwise the
+ *                     parent of the process that established the seed
+ *
+ * The record is checked lazily on the first data fetch (havege_rng()).
+ * After fork() the child's pid differs from process_id, so the inherited
+ * collector is detected and replaced by a fresh seed generation before
+ * any word from the parent's state can be returned.
+ */
+typedef struct h_seed_record {
+   pid_t       process_id;                /* process owning this seed      */
+   H_UINT      seed_generation;           /* seed generation counter       */
+   pid_t       parent_pid;               /* parent/owner of inherited state */
+} H_SEED_RECORD;
+/**
+ * Fork-safety diagnostics returned by havege_seed_status().  All counters
+ * are process-local (they are copied by fork() and then evolve independently
+ * in parent and child).
+ */
+typedef struct h_seed_status {
+   H_SEED_RECORD record;                  /* current process seed record   */
+   H_UINT      inherited;                 /* inherited records detected    */
+   H_UINT      reseeded;                  /* successful reseed operations */
+   H_UINT      failed;                    /* failed reseed attempts       */
+   H_UINT      unreset;                   /* inherited state still in use? */
+   H_UINT      last_error;                /* most recent reseed failure    */
+} H_SEED_STATUS;
 /**
  * Optional metering call-back. Called with event=0 at start of collection buffer fill.
  * Called with event=1 at end of collection buffer fill. The nCollect parameter indicates
@@ -128,7 +166,8 @@ typedef enum {
    H_NORQST,                              /* 16 sem_post request failed          */
    H_NOCOMP,                              /* 17 wait for completion failed       */
    H_EXIT,                                /* 18 Exit signal                      */
-   H_NOTIMER                              /* 19 timer failed                     */
+   H_NOTIMER,                             /* 19 timer failed                     */
+   H_NOTSEED                              /* 20 fork reset/reseed failed        */
 } H_ERR;
 /**
  * Keep compiler honest
@@ -162,6 +201,12 @@ typedef struct h_anchor {
    H_UINT      n_cores;                   /* number of cores                  */
    H_UINT      n_fills;                   /* number of buffer fills           */
    size_t      n_entropy_bytes;           /* total amount of entropy (byte)   */
+   H_SEED_RECORD seed_record;             /* process / generation / parent id  */
+   H_UINT      seed_inherited;            /* inherited-state detections        */
+   H_UINT      seed_reseeded;             /* successful reseeds                */
+   H_UINT      seed_failed;               /* failed reseed attempts            */
+   H_UINT      seed_unreset;              /* 1 while inherited state not reset */
+   H_UINT      seed_error;                /* last reseed error code            */
 } *H_PTR;
 /**
  * Fail/Success counters for tot and production tests.
@@ -249,6 +294,43 @@ H_PTR       havege_create(H_PARAMS *params);
  * havege_reparent(void) allows recovering new parent pid before havege_run() is started.
  */
 void        havege_reparent(H_PTR hptr);
+
+/**
+ * Validate the process-bound seed record.  This is called automatically by
+ * havege_rng() before the first word is produced; applications normally do
+ * not need to call it directly.
+ *
+ * Returns 0 when the record already belongs to the calling process, 1 when
+ * an inherited fork record was detected and successfully replaced by a new
+ * seed generation, and -1 when detection found an inherited record but the
+ * reseed failed (the inherited collector is destroyed and no stale output
+ * is served).  In the failure case the record keeps naming the original
+ * owning process and seed_unreset remains set, so the un-reset condition is
+ * visible through havege_seed_status().
+ */
+int         havege_fork_check(H_PTR hptr);
+
+/**
+ * Discard the current collector and establish a fresh seed generation in the
+ * calling process.  The inherited collector is destroyed before the new one
+ * is created, so a failed reseed can never fall back to the parent's random
+ * sequence.  Returns 0 on success and -1 on failure (hptr->error and
+ * havege_seed_status().last_error hold the cause).
+ *
+ * In the experimental multi-collector build (--enable-threads), the process
+ * that owns the shared collector fleet cannot replace the fleet in place;
+ * the call returns -1 with H_NOTSEED.  A forked child of such an owner is
+ * not the fleet owner and automatically switches to a private reseeded
+ * collector on its first havege_rng() call.
+ */
+int         havege_reseed(H_PTR hptr);
+
+/**
+ * Copy the current "process / seed generation / parent process identifier"
+ * record and the fork-safety counters into *status.  Returns 1 on success
+ * and 0 when hptr or status is NULL.
+ */
+int         havege_seed_status(H_PTR hptr, H_SEED_STATUS *status);
 
 /**
  * Frees all allocated anchor resources. If the multi-core option is used, this

@@ -1,0 +1,18 @@
+{
+  "uid": "69604",
+  "harness": "Codex CLI",
+  "snapshotUrl": "https://github.com/RobertaWilde/haveged/commit/120da9ca6f869be8ca001d6238a2b0cad4e061b7",
+  "harnessVersion": "codex-cli 0.167.2",
+  "operatingSystem": "Ubuntu 26.04.1 LTS",
+  "operatingSystemCell": [
+    "MacOS/Linux"
+  ],
+  "outputDirectory": "/home/dev/feedback/uid69604",
+  "wslDistro": "Ubuntu-26.04",
+  "B": {
+    "success": false,
+    "side": "B",
+    "error": "推送 69604-B 连续 2 次失败：由于连接方在一段时间后没有正确答复或连接的主机没有反应，连接尝试失败。 · 错误代码： Wsl/Service/WSAETIMEDOUT",
+    "attempts": 6
+  }
+}

@@ -94,6 +94,7 @@ build_triplet = @build@
 host_triplet = @host@
 @ENABLE_BIN_TRUE@bin_PROGRAMS = haveged$(EXEEXT)
 @ENABLE_BIN_FALSE@sbin_PROGRAMS = haveged$(EXEEXT)
+check_PROGRAMS = havegeforktest$(EXEEXT)
 subdir = src
 ACLOCAL_M4 = $(top_srcdir)/aclocal.m4
 am__aclocal_m4_deps = $(top_srcdir)/configure.ac
@@ -150,6 +151,9 @@ libhavege_la_LINK = $(LIBTOOL) $(AM_V_lt) --tag=CC $(AM_LIBTOOLFLAGS) \
 am_haveged_OBJECTS = haveged.$(OBJEXT) havegecmd.$(OBJEXT)
 haveged_OBJECTS = $(am_haveged_OBJECTS)
 haveged_DEPENDENCIES = libhavege.la
+am_havegeforktest_OBJECTS = havegeforktest.$(OBJEXT)
+havegeforktest_OBJECTS = $(am_havegeforktest_OBJECTS)
+havegeforktest_DEPENDENCIES = libhavege.la
 AM_V_P = $(am__v_P_@AM_V@)
 am__v_P_ = $(am__v_P_@AM_DEFAULT_V@)
 am__v_P_0 = false
@@ -183,8 +187,10 @@ AM_V_CCLD = $(am__v_CCLD_@AM_V@)
 am__v_CCLD_ = $(am__v_CCLD_@AM_DEFAULT_V@)
 am__v_CCLD_0 = @echo "  CCLD    " $@;
 am__v_CCLD_1 = 
-SOURCES = $(libhavege_la_SOURCES) $(haveged_SOURCES)
-DIST_SOURCES = $(libhavege_la_SOURCES) $(haveged_SOURCES)
+SOURCES = $(libhavege_la_SOURCES) $(haveged_SOURCES) \
+	$(havegeforktest_SOURCES)
+DIST_SOURCES = $(libhavege_la_SOURCES) $(haveged_SOURCES) \
+	$(havegeforktest_SOURCES)
 am__can_run_installinfo = \
   case $$AM_UPDATE_INFO_DIR in \
     n|no|NO) false;; \
@@ -343,6 +349,8 @@ libhavege_la_SOURCES = havege.c havegetune.c havegecollect.c havegetest.c \
 pkginclude_HEADERS = havege.h
 haveged_SOURCES = haveged.c haveged.h havegecmd.c havegecmd.h
 haveged_LDADD = @HA_LDFLAGS@ libhavege.la
+havegeforktest_SOURCES = havegeforktest.c
+havegeforktest_LDADD = @HA_LDFLAGS@ libhavege.la
 MAINTAINERCLEANFILES = Makefile.in
 all: all-am
 
@@ -421,6 +429,10 @@ uninstall-binPROGRAMS:
 clean-binPROGRAMS:
 	$(am__rm_f) $(bin_PROGRAMS)
 	test -z "$(EXEEXT)" || $(am__rm_f) $(bin_PROGRAMS:$(EXEEXT)=)
+
+clean-checkPROGRAMS:
+	$(am__rm_f) $(check_PROGRAMS)
+	test -z "$(EXEEXT)" || $(am__rm_f) $(check_PROGRAMS:$(EXEEXT)=)
 install-sbinPROGRAMS: $(sbin_PROGRAMS)
 	@$(NORMAL_INSTALL)
 	@list='$(sbin_PROGRAMS)'; test -n "$(sbindir)" || list=; \
@@ -505,6 +517,10 @@ libhavege.la: $(libhavege_la_OBJECTS) $(libhavege_la_DEPENDENCIES) $(EXTRA_libha
 haveged$(EXEEXT): $(haveged_OBJECTS) $(haveged_DEPENDENCIES) $(EXTRA_haveged_DEPENDENCIES) 
 	@rm -f haveged$(EXEEXT)
 	$(AM_V_CCLD)$(LINK) $(haveged_OBJECTS) $(haveged_LDADD) $(LIBS)
+
+havegeforktest$(EXEEXT): $(havegeforktest_OBJECTS) $(havegeforktest_DEPENDENCIES) $(EXTRA_havegeforktest_DEPENDENCIES)
+	@rm -f havegeforktest$(EXEEXT)
+	$(AM_V_CCLD)$(LINK) $(havegeforktest_OBJECTS) $(havegeforktest_LDADD) $(LIBS)
 
 mostlyclean-compile:
 	-rm -f *.$(OBJEXT)
@@ -646,9 +662,13 @@ distdir-am: $(DISTFILES)
 	  fi; \
 	done
 check-am: all-am
+	$(MAKE) $(AM_MAKEFLAGS) $(check_PROGRAMS)
+	$(MAKE) $(AM_MAKEFLAGS) check-local
 check: check-am
 all-am: Makefile $(PROGRAMS) $(LTLIBRARIES) $(HEADERS)
 install-binPROGRAMS: install-libLTLIBRARIES
+
+install-checkPROGRAMS: install-libLTLIBRARIES
 
 install-sbinPROGRAMS: install-libLTLIBRARIES
 
@@ -689,8 +709,9 @@ maintainer-clean-generic:
 	-$(am__rm_f) $(MAINTAINERCLEANFILES)
 clean: clean-am
 
-clean-am: clean-binPROGRAMS clean-generic clean-libLTLIBRARIES \
-	clean-libtool clean-sbinPROGRAMS mostlyclean-am
+clean-am: clean-binPROGRAMS clean-checkPROGRAMS clean-generic \
+	clean-libLTLIBRARIES clean-libtool clean-sbinPROGRAMS \
+	mostlyclean-am
 
 distclean: distclean-am
 	-rm -f Makefile
@@ -758,18 +779,18 @@ ps-am:
 uninstall-am: uninstall-binPROGRAMS uninstall-libLTLIBRARIES \
 	uninstall-pkgincludeHEADERS uninstall-sbinPROGRAMS
 
-.MAKE: install-am install-strip
+.MAKE: check-am install-am install-strip
 
-.PHONY: CTAGS GTAGS TAGS all all-am check check-am clean \
-	clean-binPROGRAMS clean-generic clean-libLTLIBRARIES \
-	clean-libtool clean-sbinPROGRAMS cscopelist-am ctags ctags-am \
-	distclean distclean-compile distclean-generic \
-	distclean-libtool distclean-tags distdir dvi dvi-am html \
-	html-am info info-am install install-am install-binPROGRAMS \
-	install-data install-data-am install-dvi install-dvi-am \
-	install-exec install-exec-am install-html install-html-am \
-	install-info install-info-am install-libLTLIBRARIES \
-	install-man install-pdf install-pdf-am \
+.PHONY: CTAGS GTAGS TAGS all all-am check check-am check-local clean \
+	clean-binPROGRAMS clean-checkPROGRAMS clean-generic \
+	clean-libLTLIBRARIES clean-libtool clean-sbinPROGRAMS \
+	cscopelist-am ctags ctags-am distclean distclean-compile \
+	distclean-generic distclean-libtool distclean-tags distdir dvi \
+	dvi-am html html-am info info-am install install-am \
+	install-binPROGRAMS install-data install-data-am install-dvi \
+	install-dvi-am install-exec install-exec-am install-html \
+	install-html-am install-info install-info-am \
+	install-libLTLIBRARIES install-man install-pdf install-pdf-am \
 	install-pkgincludeHEADERS install-ps install-ps-am \
 	install-sbinPROGRAMS install-strip installcheck \
 	installcheck-am installdirs maintainer-clean \
@@ -781,6 +802,9 @@ uninstall-am: uninstall-binPROGRAMS uninstall-libLTLIBRARIES \
 
 .PRECIOUS: Makefile
 
+
+check-local:
+	./havegeforktest$(EXEEXT)
 
 # Tell versions [3.59,3.63) of GNU make to not export all variables.
 # Otherwise a system limit (for SysV at least) may be exceeded.
